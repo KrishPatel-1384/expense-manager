@@ -4,12 +4,12 @@ import hashlib
 import hmac
 import os
 import secrets
-import sqlite3
 import time
 from typing import Literal
 
 import pandas as pd
 import plotly.express as px
+import psycopg2
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -24,7 +24,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-DB_PATH = "spendlens.db"
 FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 CATEGORIES = [
     "Food & Dining",
@@ -115,101 +114,85 @@ def verify_password(password: str, stored_hash: str, salt: str) -> bool:
     return hmac.compare_digest(computed_hash, stored_hash)
 
 
+def get_secret(key: str) -> str:
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.getenv(key, "")
+
+
 # ---------------------------------------------------------------------------
-# SQLite Persistence Layer
+# Supabase PostgreSQL Persistence Layer
 # ---------------------------------------------------------------------------
 def get_conn():
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
+    db_url = get_secret("DATABASE_URL")
+    if not db_url:
+        st.error("Service configuration error: missing DATABASE_URL in secrets.")
+        st.stop()
+    return psycopg2.connect(db_url, sslmode="require")
 
 
-def _column_exists(conn, table_name: str, column_name: str) -> bool:
-    cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()]
-    return column_name in cols
-
-
+@st.cache_resource
 def init_db():
-    with get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL DEFAULT 1,
-                date TEXT NOT NULL,
-                merchant TEXT NOT NULL,
-                category TEXT NOT NULL,
-                amount REAL NOT NULL,
-                payment_method TEXT NOT NULL,
-                notes TEXT DEFAULT '',
-                source TEXT DEFAULT 'Manual'
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS recurring (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL DEFAULT 1,
-                merchant TEXT NOT NULL,
-                category TEXT NOT NULL,
-                amount REAL NOT NULL,
-                payment_method TEXT NOT NULL,
-                frequency TEXT NOT NULL,
-                next_due_date TEXT NOT NULL,
-                active INTEGER DEFAULT 1
-            )
-            """
-        )
-
-        # Safe migration for existing databases created before auth was added
-        if not _column_exists(conn, "expenses", "user_id"):
-            conn.execute("ALTER TABLE expenses ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
-        if not _column_exists(conn, "recurring", "user_id"):
-            conn.execute("ALTER TABLE recurring ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
-
-        # Budgets table needs composite primary key (user_id, category)
-        budget_table = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='budgets'"
-        ).fetchone()
-        if not budget_table:
-            conn.execute(
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
                 """
-                CREATE TABLE budgets (
-                    user_id INTEGER NOT NULL,
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS expenses (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    date TEXT NOT NULL,
+                    merchant TEXT NOT NULL,
                     category TEXT NOT NULL,
-                    monthly_limit REAL NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL,
+                    payment_method TEXT NOT NULL,
+                    notes TEXT DEFAULT '',
+                    source TEXT DEFAULT 'Manual'
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS budgets (
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    monthly_limit DOUBLE PRECISION NOT NULL,
                     PRIMARY KEY (user_id, category)
                 )
                 """
             )
-        elif not _column_exists(conn, "budgets", "user_id"):
-            conn.execute("ALTER TABLE budgets RENAME TO budgets_old")
-            conn.execute(
+            cur.execute(
                 """
-                CREATE TABLE budgets (
-                    user_id INTEGER NOT NULL,
+                CREATE TABLE IF NOT EXISTS recurring (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    merchant TEXT NOT NULL,
                     category TEXT NOT NULL,
-                    monthly_limit REAL NOT NULL,
-                    PRIMARY KEY (user_id, category)
+                    amount DOUBLE PRECISION NOT NULL,
+                    payment_method TEXT NOT NULL,
+                    frequency TEXT NOT NULL,
+                    next_due_date TEXT NOT NULL,
+                    active INTEGER DEFAULT 1
                 )
                 """
             )
-            conn.execute(
-                "INSERT INTO budgets (user_id, category, monthly_limit) SELECT 1, category, monthly_limit FROM budgets_old"
-            )
-            conn.execute("DROP TABLE budgets_old")
-
         conn.commit()
+    finally:
+        conn.close()
 
 
 def create_user(username: str, password: str) -> tuple[bool, str, dict | None]:
@@ -220,25 +203,36 @@ def create_user(username: str, password: str) -> tuple[bool, str, dict | None]:
         return False, "Password must be at least 6 characters.", None
 
     pw_hash, salt = hash_password(password)
+    conn = get_conn()
     try:
-        with get_conn() as conn:
-            cur = conn.execute(
-                "INSERT INTO users (username, password_hash, salt, created_at) VALUES (?, ?, ?, ?)",
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (username, password_hash, salt, created_at) VALUES (%s, %s, %s, %s) RETURNING id",
                 (clean_user, pw_hash, salt, dt.datetime.now().isoformat()),
             )
-            conn.commit()
-            return True, "Account created.", {"id": cur.lastrowid, "username": clean_user}
-    except sqlite3.IntegrityError:
+            new_id = cur.fetchone()[0]
+        conn.commit()
+        return True, "Account created.", {"id": new_id, "username": clean_user}
+    except psycopg2.IntegrityError:
+        conn.rollback()
         return False, "Username already exists. Please log in or choose another.", None
+    finally:
+        conn.close()
 
 
 def authenticate_user(username: str, password: str) -> tuple[bool, str, dict | None]:
     clean_user = username.strip().lower()
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id, username, password_hash, salt FROM users WHERE username=?",
-            (clean_user,),
-        ).fetchone()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, password_hash, salt FROM users WHERE username=%s",
+                (clean_user,),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
     if not row:
         return False, "Invalid username or password.", None
     uid, uname, pw_hash, salt = row
@@ -248,98 +242,145 @@ def authenticate_user(username: str, password: str) -> tuple[bool, str, dict | N
 
 
 def load_expenses(user_id: int) -> pd.DataFrame:
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            "SELECT id, date, merchant, category, amount, payment_method, notes, source "
-            "FROM expenses WHERE user_id=? ORDER BY date DESC, id DESC",
-            conn,
-            params=(int(user_id),),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, date, merchant, category, amount, payment_method, notes, source "
+                "FROM expenses WHERE user_id=%s ORDER BY date DESC, id DESC",
+                (int(user_id),),
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+    finally:
+        conn.close()
+
+    df = pd.DataFrame(rows, columns=cols)
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"]).dt.date
     return df
 
 
 def add_expense(user_id: int, date_str, merchant, category, amount, payment_method, notes="", source="Manual"):
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO expenses (user_id, date, merchant, category, amount, payment_method, notes, source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (int(user_id), str(date_str), merchant, category, float(amount), payment_method, notes, source),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO expenses (user_id, date, merchant, category, amount, payment_method, notes, source)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (int(user_id), str(date_str), merchant, category, float(amount), payment_method, notes, source),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def update_expense(user_id: int, row_id, date_str, merchant, category, amount, payment_method, notes):
-    with get_conn() as conn:
-        conn.execute(
-            """
-            UPDATE expenses
-            SET date=?, merchant=?, category=?, amount=?, payment_method=?, notes=?
-            WHERE id=? AND user_id=?
-            """,
-            (str(date_str), merchant, category, float(amount), payment_method, notes, int(row_id), int(user_id)),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE expenses
+                SET date=%s, merchant=%s, category=%s, amount=%s, payment_method=%s, notes=%s
+                WHERE id=%s AND user_id=%s
+                """,
+                (str(date_str), merchant, category, float(amount), payment_method, notes, int(row_id), int(user_id)),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def delete_expenses(user_id: int, ids):
     if not ids:
         return
-    with get_conn() as conn:
-        conn.executemany(
-            "DELETE FROM expenses WHERE id=? AND user_id=?",
-            [(int(i), int(user_id)) for i in ids],
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "DELETE FROM expenses WHERE id=%s AND user_id=%s",
+                [(int(i), int(user_id)) for i in ids],
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def load_budgets(user_id: int) -> dict:
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT category, monthly_limit FROM budgets WHERE user_id=?",
-            (int(user_id),),
-        ).fetchall()
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT category, monthly_limit FROM budgets WHERE user_id=%s",
+                (int(user_id),),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
     return {cat: float(lim) for cat, lim in rows}
 
 
 def save_budget(user_id: int, category: str, limit: float):
-    with get_conn() as conn:
-        if limit <= 0:
-            conn.execute("DELETE FROM budgets WHERE user_id=? AND category=?", (int(user_id), category))
-        else:
-            conn.execute(
-                "INSERT OR REPLACE INTO budgets (user_id, category, monthly_limit) VALUES (?, ?, ?)",
-                (int(user_id), category, float(limit)),
-            )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            if limit <= 0:
+                cur.execute(
+                    "DELETE FROM budgets WHERE user_id=%s AND category=%s",
+                    (int(user_id), category),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO budgets (user_id, category, monthly_limit)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (user_id, category)
+                    DO UPDATE SET monthly_limit = EXCLUDED.monthly_limit
+                    """,
+                    (int(user_id), category, float(limit)),
+                )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def load_recurring(user_id: int) -> pd.DataFrame:
-    with get_conn() as conn:
-        df = pd.read_sql_query(
-            "SELECT id, merchant, category, amount, payment_method, frequency, next_due_date, active "
-            "FROM recurring WHERE user_id=? ORDER BY next_due_date ASC",
-            conn,
-            params=(int(user_id),),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, merchant, category, amount, payment_method, frequency, next_due_date, active "
+                "FROM recurring WHERE user_id=%s ORDER BY next_due_date ASC",
+                (int(user_id),),
+            )
+            rows = cur.fetchall()
+            cols = [desc[0] for desc in cur.description]
+    finally:
+        conn.close()
+
+    df = pd.DataFrame(rows, columns=cols)
     if not df.empty:
         df["next_due_date"] = pd.to_datetime(df["next_due_date"]).dt.date
     return df
 
 
 def add_recurring(user_id: int, merchant, category, amount, payment_method, frequency, next_due_date):
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO recurring (user_id, merchant, category, amount, payment_method, frequency, next_due_date, active)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-            """,
-            (int(user_id), merchant, category, float(amount), payment_method, frequency, str(next_due_date)),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO recurring (user_id, merchant, category, amount, payment_method, frequency, next_due_date, active)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 1)
+                """,
+                (int(user_id), merchant, category, float(amount), payment_method, frequency, str(next_due_date)),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def advance_date(d: dt.date, frequency: str) -> dt.date:
@@ -365,27 +406,42 @@ def log_recurring_item(user_id: int, rec_row):
         source="Recurring",
     )
     next_dt = advance_date(rec_row["next_due_date"], rec_row["frequency"])
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE recurring SET next_due_date=? WHERE id=? AND user_id=?",
-            (next_dt.isoformat(), int(rec_row["id"]), int(user_id)),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE recurring SET next_due_date=%s WHERE id=%s AND user_id=%s",
+                (next_dt.isoformat(), int(rec_row["id"]), int(user_id)),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def toggle_recurring_active(user_id: int, rec_id: int, current_active: int):
-    with get_conn() as conn:
-        conn.execute(
-            "UPDATE recurring SET active=? WHERE id=? AND user_id=?",
-            (0 if current_active else 1, int(rec_id), int(user_id)),
-        )
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE recurring SET active=%s WHERE id=%s AND user_id=%s",
+                (0 if current_active else 1, int(rec_id), int(user_id)),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def delete_recurring(user_id: int, rec_id: int):
-    with get_conn() as conn:
-        conn.execute("DELETE FROM recurring WHERE id=? AND user_id=?", (int(rec_id), int(user_id)))
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM recurring WHERE id=%s AND user_id=%s",
+                (int(rec_id), int(user_id)),
+            )
         conn.commit()
+    finally:
+        conn.close()
 
 
 def seed_demo_data(user_id: int):
@@ -426,25 +482,20 @@ def seed_demo_data(user_id: int):
 
 
 def clear_all_data(user_id: int):
-    with get_conn() as conn:
-        conn.execute("DELETE FROM expenses WHERE user_id=?", (int(user_id),))
-        conn.execute("DELETE FROM budgets WHERE user_id=?", (int(user_id),))
-        conn.execute("DELETE FROM recurring WHERE user_id=?", (int(user_id),))
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM expenses WHERE user_id=%s", (int(user_id),))
+            cur.execute("DELETE FROM budgets WHERE user_id=%s", (int(user_id),))
+            cur.execute("DELETE FROM recurring WHERE user_id=%s", (int(user_id),))
         conn.commit()
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
 # Gemini AI Functions (With Retry, Fallback & Multi-Entry Extraction)
 # ---------------------------------------------------------------------------
-def get_default_api_key() -> str:
-    try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
-    except Exception:
-        pass
-    return os.getenv("GEMINI_API_KEY", "")
-
-
 def generate_with_retry(client, primary_model: str, contents, config, retries: int = 3):
     models_to_try = [primary_model] + [m for m in FALLBACK_MODELS if m != primary_model]
     last_err = None
@@ -691,7 +742,7 @@ user_id = current_user["id"]
 # ---------------------------------------------------------------------------
 # Load API Key & Model Silently (Hidden from Users)
 # ---------------------------------------------------------------------------
-api_key = get_default_api_key()
+api_key = get_secret("GEMINI_API_KEY")
 model_id = "gemini-3.8-flash"
 
 # ---------------------------------------------------------------------------
@@ -1040,7 +1091,6 @@ with tab_stmt:
             st.rerun()
 
 
-# ========================== TAB 3: DASHBOARD ===============================
 # ========================== TAB 3: DASHBOARD ===============================
 with tab_dash:
     df = load_expenses(user_id)
